@@ -1,0 +1,8 @@
+Flask>=3.0,<4
+torch>=2.6
+transformers>=4.45,<5
+huggingface_hub
+numpy
+py_vncorenlp==0.1.4
+faster-whisper>=1.2,<2
+av>=11,<19
