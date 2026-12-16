@@ -1,0 +1,14 @@
+{
+  "checkpoint": "best.pt",
+  "pooling": "cls",
+  "dropout": 0.2,
+  "learning_rate": 1e-05,
+  "batch_size": 16,
+  "max_length": 256,
+  "best_epoch": 7,
+  "best_val_macro_f1": 0.8524624259542781,
+  "resolved_snapshot": "ce23bbd954438fd5299906435183a8f9c93d009a",
+  "checkpoint_repo": "vinai/phobert-base",
+  "compress_fp16": true,
+  "openvino_version": "2026.5.1-23908-ab249a03430-releases/2026/5.1"
+}

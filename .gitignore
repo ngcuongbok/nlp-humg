@@ -5,6 +5,4 @@ backend/resources/
 sentiment_web/
 __pycache__/
 *.pyc
-*.pt
-model/*.xml
-model/*.bin
+~$*
