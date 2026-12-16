@@ -6,3 +6,4 @@ numpy
 py_vncorenlp==0.1.4
 faster-whisper>=1.2,<2
 av>=11,<19
+openvino>=2025.0

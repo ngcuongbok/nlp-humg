@@ -47,6 +47,7 @@ export default function StatusBar({ status, connError, onReload, onStatus }) {
           {status?.message && cls !== 'ready' && <p className={cls === 'error' ? 'err' : ''}>{status.message}</p>}
           {status?.state === 'ready' && (
             <dl className="info">
+              <dt>Runtime</dt><dd>{info.runtime || 'PyTorch'}</dd>
               <dt>Pooling</dt><dd>{info.pooling?.toUpperCase()}</dd>
               <dt>Best epoch</dt><dd>{info.best_epoch}</dd>
               <dt>Val Macro-F1</dt><dd>{info.best_val_macro_f1 != null ? (info.best_val_macro_f1 * 100).toFixed(2) + '%' : '-'}</dd>

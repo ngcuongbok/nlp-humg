@@ -183,6 +183,8 @@ class SentimentService:
         self.segmenter = None
         self.tokenizer = None
         self.model = None
+        self.ov_model = None
+        self.ov_output = None
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.max_length = 256
 
@@ -218,21 +220,47 @@ class SentimentService:
             self._log(f"Lỗi nạp mô hình: {error}")
 
     def _load(self):
+        import json
         from transformers import AutoConfig, AutoModel, AutoTokenizer, RobertaConfig
 
-        if not self.checkpoint.is_file():
-            raise FileNotFoundError(f"Không thấy checkpoint {self.checkpoint}")
-        self._log(f"Đang đọc checkpoint {self.checkpoint.name}...")
-        payload = torch.load(self.checkpoint, map_location="cpu", weights_only=True)
-        config = payload["config"]
-        self.max_length = int(config.get("max_length", 256))
+        ov_xml = self.checkpoint.with_name("best_ov.xml")
+        ov_meta_path = ov_xml.with_suffix(".json")
+        use_openvino = False
+        if self.device.type == "cpu" and ov_xml.is_file() and ov_meta_path.is_file():
+            try:
+                import openvino as ov
+                use_openvino = True
+            except ImportError:
+                ov = None
 
-        # Nếu best.pt có kèm inference_assets (bản notebook mới) thì giải nén ra thư mục local.
-        assets = payload.get("inference_assets") or {}
-        if assets and not all((PHOBERT_LOCAL_DIR / f).is_file() for f in TOKENIZER_REQUIRED):
-            PHOBERT_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
-            for name, data in assets.items():
-                (PHOBERT_LOCAL_DIR / name).write_bytes(data)
+        if use_openvino:
+            self._log(f"Đang đọc cấu hình OpenVINO ({ov_xml.name})...")
+            meta = json.loads(ov_meta_path.read_text(encoding="utf-8"))
+            config = {
+                "pooling": meta["pooling"],
+                "dropout": meta.get("dropout"),
+                "learning_rate": meta.get("learning_rate"),
+                "batch_size": meta.get("batch_size"),
+                "max_length": meta.get("max_length", 256),
+                "resolved_snapshot": meta.get("resolved_snapshot"),
+                "checkpoint": meta.get("checkpoint_repo", PHOBERT_REPO),
+            }
+            payload = {"best_epoch": meta.get("best_epoch"), "best_val_macro_f1": meta.get("best_val_macro_f1")}
+        else:
+            if not self.checkpoint.is_file():
+                raise FileNotFoundError(f"Không thấy checkpoint {self.checkpoint}")
+            self._log(f"Đang đọc checkpoint {self.checkpoint.name}...")
+            payload = torch.load(self.checkpoint, map_location="cpu", weights_only=True)
+            config = payload["config"]
+
+            # Nếu best.pt có kèm inference_assets (bản notebook mới) thì giải nén ra thư mục local.
+            assets = payload.get("inference_assets") or {}
+            if assets and not all((PHOBERT_LOCAL_DIR / f).is_file() for f in TOKENIZER_REQUIRED):
+                PHOBERT_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+                for name, data in assets.items():
+                    (PHOBERT_LOCAL_DIR / name).write_bytes(data)
+
+        self.max_length = int(config.get("max_length", 256))
 
         if self.segmenter is None:
             self._log("Đang chuẩn bị VnCoreNLP (tách từ)...")
@@ -253,31 +281,46 @@ class SentimentService:
         self.tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), use_fast=False, local_files_only=True)
         self.tokenizer.padding_side = "right"
 
-        self._log("Đang dựng PhoBERT và nạp trọng số fine-tune...")
-        if (tok_dir / "config.json").is_file():
-            enc_config = AutoConfig.from_pretrained(str(tok_dir), local_files_only=True)
+        if use_openvino:
+            self._log("Đang biên dịch mô hình OpenVINO (CPU)...")
+            compiled = ov.Core().compile_model(str(ov_xml), "CPU")
+            self.ov_model = compiled
+            self.ov_output = compiled.output(0)
+            self.model = None
+            runtime_label = f"OpenVINO {ov.__version__.split('-')[0]}"
         else:
-            enc_config = RobertaConfig(**PHOBERT_BASE_CONFIG)
-        encoder = AutoModel.from_config(enc_config, add_pooling_layer=False)
-        model = PhoBertSentiment(config["pooling"], encoder, dropout=config.get("dropout", 0.1),
-                                 cls_id=self.tokenizer.cls_token_id, sep_id=self.tokenizer.sep_token_id)
-        state = payload["model_state"]
-        state = {k: v for k, v in state.items() if not k.endswith("position_ids")}
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        missing = [k for k in missing if not k.endswith("position_ids")]
-        if missing or unexpected:
-            raise RuntimeError(f"Trọng số không khớp kiến trúc. Thiếu: {missing[:5]} Thừa: {unexpected[:5]}")
-        self.model = model.to(self.device).eval()
+            self._log("Đang dựng PhoBERT và nạp trọng số fine-tune...")
+            if (tok_dir / "config.json").is_file():
+                enc_config = AutoConfig.from_pretrained(str(tok_dir), local_files_only=True)
+            else:
+                enc_config = RobertaConfig(**PHOBERT_BASE_CONFIG)
+            encoder = AutoModel.from_config(enc_config, add_pooling_layer=False)
+            model = PhoBertSentiment(config["pooling"], encoder, dropout=config.get("dropout", 0.1),
+                                     cls_id=self.tokenizer.cls_token_id, sep_id=self.tokenizer.sep_token_id)
+            state = payload["model_state"]
+            state = {k: v for k, v in state.items() if not k.endswith("position_ids")}
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            missing = [k for k in missing if not k.endswith("position_ids")]
+            if missing or unexpected:
+                raise RuntimeError(f"Trọng số không khớp kiến trúc. Thiếu: {missing[:5]} Thừa: {unexpected[:5]}")
+            self.model = model.to(self.device).eval()
+            self.ov_model = None
+            self.ov_output = None
+            runtime_label = "PyTorch"
+            del state
+
         with self.lock:
             self.info = {
-                "checkpoint": str(self.checkpoint), "pooling": config["pooling"],
+                "checkpoint": str(ov_xml if use_openvino else self.checkpoint),
+                "runtime": runtime_label,
+                "pooling": config["pooling"],
                 "dropout": config.get("dropout"), "learning_rate": config.get("learning_rate"),
                 "batch_size": config.get("batch_size"), "max_length": self.max_length,
                 "best_epoch": payload.get("best_epoch"),
                 "best_val_macro_f1": payload.get("best_val_macro_f1"),
                 "device": str(self.device), "labels": LABEL_VI,
             }
-        del payload, state
+        del payload
 
     # ---- suy luận
     def _segment(self, text: str) -> str:
@@ -309,9 +352,14 @@ class SentimentService:
             full_lens = [len(ids) for ids in self.tokenizer(segs, truncation=False, padding=False)["input_ids"]]
             enc = self.tokenizer(segs, truncation=True, max_length=self.max_length, padding=True,
                                  return_attention_mask=True, return_special_tokens_mask=True,
-                                 return_tensors="pt").to(self.device)
-            with torch.inference_mode():
-                probs = self.model(**enc)["probabilities"].float().cpu().numpy().astype(np.float64)
+                                 return_token_type_ids=False, return_tensors="pt")
+            if self.ov_model is not None:
+                ov_inputs = {k: v.numpy() for k, v in enc.items()}
+                probs = self.ov_model(ov_inputs)[self.ov_output].astype(np.float64)
+            else:
+                enc = enc.to(self.device)
+                with torch.inference_mode():
+                    probs = self.model(**enc)["probabilities"].float().cpu().numpy().astype(np.float64)
             for (i, raw, cleaned, segmented), p, n_tok in zip(chunk, probs, full_lens):
                 p = p / p.sum()
                 pid = int(p.argmax())
